@@ -103,6 +103,7 @@ interface PluginConfig {
     openclawThinkingOff: boolean;
     openclawForceNonStreaming: boolean;
     openclawVoiceSystemPrompt: string;
+    openclawVoiceMessageSuffix: string;
     transitionPhrases: string[];
     debugLogEnabled: boolean;
     voiceContextMaxTurns: number;
@@ -634,7 +635,7 @@ const DEFAULT_VOICE_CONTEXT_MAX_CHARS = 1400;
 const MAX_VOICE_CONTEXT_TURNS = 24;
 const MAX_VOICE_CONTEXT_CHARS = 8000;
 const MAX_OPENCLAW_VOICE_SYSTEM_PROMPT_CHARS = 6000;
-const OPENCLAW_VOICE_REPLY_FORMAT_PROMPT =
+const DEFAULT_OPENCLAW_VOICE_MESSAGE_SUFFIX =
     "用于小爱音箱播报的内容请用简短、自然、适合朗读的分段纯文本，省略 Markdown 标记。";
 const MAX_TRANSITION_PHRASES = 12;
 const MAX_TRANSITION_PHRASE_CHARS = 40;
@@ -2858,6 +2859,10 @@ async function resolvePluginConfig(
         ),
         { fallbackToDefault: true }
     );
+    const openclawVoiceMessageSuffix =
+        typeof apiConfig.openclawVoiceMessageSuffix === "string"
+            ? apiConfig.openclawVoiceMessageSuffix.trim()
+            : DEFAULT_OPENCLAW_VOICE_MESSAGE_SUFFIX;
     const transitionPhrases = normalizeTransitionPhrasesInput(
         apiConfig.transitionPhrases ??
             env.XIAOAI_CLOUD_TRANSITION_PHRASES ??
@@ -3013,6 +3018,7 @@ async function resolvePluginConfig(
         openclawThinkingOff,
         openclawForceNonStreaming,
         openclawVoiceSystemPrompt,
+        openclawVoiceMessageSuffix,
         transitionPhrases,
         debugLogEnabled,
         voiceContextMaxTurns,
@@ -21174,7 +21180,6 @@ class XiaoaiCloudPlugin {
         const requestBody = {
             model: agentId.startsWith("openclaw:") ? agentId : `openclaw:${agentId}`,
             input: this.buildOpenclawResponsesInput(text, config),
-            instructions: OPENCLAW_VOICE_REPLY_FORMAT_PROMPT,
             stream: false,
             ...(activeRun.sessionKey ? { user: activeRun.sessionKey } : {}),
         };
@@ -21260,9 +21265,11 @@ class XiaoaiCloudPlugin {
             );
         }
 
+        const message = config.openclawVoiceMessageSuffix
+            ? `${text}\n\n${config.openclawVoiceMessageSuffix}`
+            : text;
         const params: Record<string, any> = {
-            message: text,
-            extraSystemPrompt: OPENCLAW_VOICE_REPLY_FORMAT_PROMPT,
+            message,
             timeout: Math.ceil(OPENCLAW_AGENT_WAIT_TIMEOUT_MS / 1000),
             idempotencyKey: randomBytes(12).toString("hex"),
         };
@@ -21290,7 +21297,7 @@ class XiaoaiCloudPlugin {
             const payloads = config.openclawForceNonStreaming
                 ? await this.deliverAgentPromptViaResponsesApi(
                     config,
-                    text,
+                    message,
                     label,
                     activeRun
                 )

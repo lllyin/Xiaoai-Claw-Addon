@@ -54,6 +54,8 @@ flowchart TB
 
 安装脚本默认配置专属 `xiaoai` 智能体。插件把接管的任务转交给当前配置的智能体，文字回复通过音箱原生播报，音频由音箱访问原地址或通过插件中转。
 
+转发给智能体的语音消息默认在末尾追加纯文本播报提示，这段文字会显示在 OpenClaw 语音会话的用户消息里。可以在 `plugins.entries.openclaw-plugin-xiaoai-cloud.config` 中设置 `openclawVoiceMessageSuffix` 自定义提示，设为空字符串 `""` 可关闭追加。
+
 ## 可选的本地唤醒确认
 
 这项功能在唤醒模式（`wake`）下生效。默认唤醒词和确认语中的助手名称均为「小龙虾」。在 `plugins.entries.openclaw-plugin-xiaoai-cloud.config` 中加入下列字段，可先呼叫助手，听到本地确认后再提问。配置了 `wakeConfirmation` 对象时，`enabled` 默认为 `true`。以下示例将窗口设为 35 秒，默认时长为 30 秒。

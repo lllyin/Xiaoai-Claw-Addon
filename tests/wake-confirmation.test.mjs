@@ -128,22 +128,23 @@ test("direct tasks, bare-word opt-out, window expiry, proxy and silent routing",
     plugin.stopPolling();
 });
 
-test("voice requests carry the same plain-text system instruction on both transports", async (t) => {
-    const { plugin } = fixture();
+test("voice requests use the configured user message suffix on both transports", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "xiaoai-voice-message-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const pluginConfig = { openclawAgent: "voice-test", openclawThinkingOff: true };
+    const plugin = createXiaoaiCloudPlugin({
+        pluginConfig,
+        runtime: { state: { resolveStateDir: () => dir } },
+    });
     const question = "帮我查一下内存";
+    const defaultSuffix = "用于小爱音箱播报的内容请用简短、自然、适合朗读的分段纯文本，省略 Markdown 标记。";
+    const customSuffix = "请用两句纯文本给出结论。";
     let gatewayRequest;
     plugin.runOpenclawGatewayCall = async (_config, method, params) => {
         assert.equal(method, "agent");
         gatewayRequest = params;
         return { status: "ok" };
     };
-
-    await plugin.deliverAgentPrompt(question);
-    assert.equal(gatewayRequest.message, question);
-    assert.match(gatewayRequest.extraSystemPrompt, /分段纯文本.*Markdown/);
-
-    plugin.config.openclawForceNonStreaming = true;
-    plugin.config.openclawThinkingOff = true;
     plugin.readOpenclawGatewayAuthState = async () => ({
         bearerSecret: "test-token",
         globalConfig: { gateway: { http: { endpoints: { responses: { enabled: true } } } } },
@@ -155,9 +156,24 @@ test("voice requests carry the same plain-text system instruction on both transp
         return Response.json({ output: [] });
     });
 
-    await plugin.deliverAgentPrompt(question);
-    assert.equal(requestBody.input, `/thinking off\n${question}`);
-    assert.equal(requestBody.instructions, gatewayRequest.extraSystemPrompt);
+    for (const [suffix, expectedMessage] of [
+        [undefined, `${question}\n\n${defaultSuffix}`],
+        [customSuffix, `${question}\n\n${customSuffix}`],
+        ["", question],
+    ]) {
+        pluginConfig.openclawVoiceMessageSuffix = suffix;
+        pluginConfig.openclawForceNonStreaming = false;
+        await plugin.loadConfig(true);
+        await plugin.deliverAgentPrompt(question);
+        assert.equal(gatewayRequest.message, expectedMessage);
+        assert.equal(gatewayRequest.extraSystemPrompt, undefined);
+
+        pluginConfig.openclawForceNonStreaming = true;
+        await plugin.loadConfig(true);
+        await plugin.deliverAgentPrompt(question);
+        assert.equal(requestBody.input, `/thinking off\n${expectedMessage}`);
+        assert.equal(requestBody.instructions, undefined);
+    }
 });
 
 test("both OpenClaw text reply paths give long replies a full follow-up window", async (t) => {
