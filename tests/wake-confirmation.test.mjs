@@ -128,6 +128,38 @@ test("direct tasks, bare-word opt-out, window expiry, proxy and silent routing",
     plugin.stopPolling();
 });
 
+test("voice requests carry the same plain-text system instruction on both transports", async (t) => {
+    const { plugin } = fixture();
+    const question = "帮我查一下内存";
+    let gatewayRequest;
+    plugin.runOpenclawGatewayCall = async (_config, method, params) => {
+        assert.equal(method, "agent");
+        gatewayRequest = params;
+        return { status: "ok" };
+    };
+
+    await plugin.deliverAgentPrompt(question);
+    assert.equal(gatewayRequest.message, question);
+    assert.match(gatewayRequest.extraSystemPrompt, /分段纯文本.*Markdown/);
+
+    plugin.config.openclawForceNonStreaming = true;
+    plugin.config.openclawThinkingOff = true;
+    plugin.readOpenclawGatewayAuthState = async () => ({
+        bearerSecret: "test-token",
+        globalConfig: { gateway: { http: { endpoints: { responses: { enabled: true } } } } },
+    });
+    plugin.computeOpenclawGatewayHttpBaseUrls = async () => ["http://127.0.0.1"];
+    let requestBody;
+    t.mock.method(globalThis, "fetch", async (_url, options) => {
+        requestBody = JSON.parse(options.body);
+        return Response.json({ output: [] });
+    });
+
+    await plugin.deliverAgentPrompt(question);
+    assert.equal(requestBody.input, `/thinking off\n${question}`);
+    assert.equal(requestBody.instructions, gatewayRequest.extraSystemPrompt);
+});
+
 test("both OpenClaw text reply paths give long replies a full follow-up window", async (t) => {
     const acknowledgedAt = 100_000;
     const reply = "今天吃了两杯酸奶，一杯在早餐后，另一杯在下午。".repeat(12);

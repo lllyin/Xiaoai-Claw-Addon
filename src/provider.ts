@@ -634,6 +634,8 @@ const DEFAULT_VOICE_CONTEXT_MAX_CHARS = 1400;
 const MAX_VOICE_CONTEXT_TURNS = 24;
 const MAX_VOICE_CONTEXT_CHARS = 8000;
 const MAX_OPENCLAW_VOICE_SYSTEM_PROMPT_CHARS = 6000;
+const OPENCLAW_VOICE_REPLY_FORMAT_PROMPT =
+    "用于小爱音箱播报的内容请用简短、自然、适合朗读的分段纯文本，省略 Markdown 标记。";
 const MAX_TRANSITION_PHRASES = 12;
 const MAX_TRANSITION_PHRASE_CHARS = 40;
 const OPENCLAW_AGENT_PROMPT_FILENAME = "AGENTS.md";
@@ -21172,6 +21174,7 @@ class XiaoaiCloudPlugin {
         const requestBody = {
             model: agentId.startsWith("openclaw:") ? agentId : `openclaw:${agentId}`,
             input: this.buildOpenclawResponsesInput(text, config),
+            instructions: OPENCLAW_VOICE_REPLY_FORMAT_PROMPT,
             stream: false,
             ...(activeRun.sessionKey ? { user: activeRun.sessionKey } : {}),
         };
@@ -21259,6 +21262,7 @@ class XiaoaiCloudPlugin {
 
         const params: Record<string, any> = {
             message: text,
+            extraSystemPrompt: OPENCLAW_VOICE_REPLY_FORMAT_PROMPT,
             timeout: Math.ceil(OPENCLAW_AGENT_WAIT_TIMEOUT_MS / 1000),
             idempotencyKey: randomBytes(12).toString("hex"),
         };
