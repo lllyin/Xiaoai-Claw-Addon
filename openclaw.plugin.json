@@ -185,15 +185,16 @@
       "wakeConfirmation": {
         "type": "object",
         "additionalProperties": false,
-        "description": "可选的本地唤醒确认，仅在唤醒模式生效。不配置或 enabled=false 时保留原有行为；配置对象存在但省略 enabled 时启用。确认成功后开启免唤醒窗口，仍需“小爱同学”唤起收音。",
+        "description": "唤醒模式下的本地确认和到期提示。配置对象存在时默认启用，可用 enabled=false 关闭。确认成功后开启免唤醒窗口，仍需“小爱同学”唤起收音。窗口自然到期且无待回复请求时播报 timeoutReply。",
         "properties": {
           "enabled": { "type": "boolean", "description": "是否启用；省略时默认启用。" },
-          "assistantName": { "type": "string", "maxLength": 40, "description": "确认语中的助手名称，默认为“小龙虾”。唤醒识别使用 wakeWordPattern。" },
+          "assistantName": { "type": "string", "maxLength": 40, "description": "确认语和到期提示中的助手名称，默认为“小龙虾”。唤醒识别使用 wakeWordPattern。" },
           "prefixes": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 40 }, "description": "纯唤醒指令前缀，默认呼叫、叫一下、召唤、呼唤；空数组表示不使用前缀。" },
           "allowBareWakeWord": { "type": "boolean", "description": "默认 true。单说唤醒词也本地确认；false 时单说唤醒词仍调用 Agent。" },
           "replyTemplate": { "type": "string", "maxLength": 240, "description": "确认语，支持 {assistantName} 和 {dialogWindowSeconds}。默认：{assistantName}在呢，接下来{dialogWindowSeconds}秒可以直接和我对话。" },
           "exitPhrases": { "type": "array", "maxItems": 20, "items": { "type": "string", "minLength": 1, "maxLength": 40 }, "description": "窗口内完整匹配后本地退出，默认结束对话、退出对话、退下吧；空数组表示不使用退出口令。" },
-          "exitReply": { "type": "string", "maxLength": 240, "description": "退出确认语，默认“好的，有事再叫我。”" }
+          "exitReply": { "type": "string", "maxLength": 240, "description": "退出确认语，默认“好的，有事再叫我。”" },
+          "timeoutReply": { "type": "string", "maxLength": 240, "description": "窗口自然到期时的播报语，支持 {assistantName} 占位符。默认为“{assistantName}即将退出”。" }
         }
       },
       "dialogWindowSeconds": {

@@ -6,6 +6,7 @@ export interface WakeConfirmationConfig {
     replyTemplate: string;
     exitPhrases: string[];
     exitReply: string;
+    timeoutReply: string;
 }
 
 export type ConversationRoute =
@@ -44,6 +45,7 @@ export function resolveWakeConfirmation(value: unknown): WakeConfirmationConfig 
         replyTemplate: text(config.replyTemplate, DEFAULT_REPLY),
         exitPhrases: phrases(config.exitPhrases, DEFAULT_EXIT_PHRASES),
         exitReply: text(config.exitReply, "好的，有事再叫我。"),
+        timeoutReply: text(config.timeoutReply, "{assistantName}即将退出"),
     };
 }
 

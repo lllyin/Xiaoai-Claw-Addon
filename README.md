@@ -69,7 +69,8 @@ flowchart TB
     "allowBareWakeWord": true,
     "replyTemplate": "{assistantName}在呢，接下来{dialogWindowSeconds}秒可以直接和我对话。",
     "exitPhrases": ["结束对话", "退出对话", "退下吧"],
-    "exitReply": "好的，有事再叫我。"
+    "exitReply": "好的，有事再叫我。",
+    "timeoutReply": "{assistantName}即将退出"
   }
 }
 ```
@@ -90,8 +91,9 @@ flowchart TB
 - 「小龙虾帮我查内存」和「呼叫小龙虾帮我查内存」会保留具体任务，交给当前配置的智能体。
 - 每轮成功提交播报后刷新窗口。原生文字播报按文本长度估算结束时间，音频优先使用时长和播放进度，缺少时长的外部音频从提交时起算。窗口内可省略助手名字，仍需说「小爱同学」让音箱收音。
 - 重新呼叫可再次确认并刷新窗口。窗口内完整说出「退出对话」等退出口令时，插件本地回应并关闭窗口。
+- 窗口自然到期时，音箱会播报一次 `timeoutReply`。默认是 `{assistantName}即将退出`，也可以设置为 `{assistantName}退下啦！`。正在等待 OpenClaw 回复时略过到期提示。
 
-`assistantName` 用于确认语中的名称，识别由 `wakeWordPattern` 决定。将 `prefixes` 或 `exitPhrases` 设为空数组可关闭相应口令。
+`assistantName` 用于确认语和到期提示中的名称，识别由 `wakeWordPattern` 决定。将 `prefixes` 或 `exitPhrases` 设为空数组可关闭相应口令。
 
 控制台显示接管状态、估算倒计时和消息来源。「实际播放状态未知」是小米原生回复的历史标签。会话记录有回复内容，逐条播放结果无法从该记录确定。
 

@@ -3082,6 +3082,7 @@ class XiaoaiCloudPlugin {
     private continuousDialogWindow = DEFAULT_DIALOG_WINDOW_SECONDS;
     private lastOpenclawSpeakTime = 0;
     private lastDialogWindowOpenedAt = 0;
+    private dialogWindowExpiryTimer?: NodeJS.Timeout;
     private lastNonZeroVolume = 15;
     private volumeMutationSequence = 0;
     private pendingVolumeState?: PendingVolumeState;
@@ -4303,6 +4304,7 @@ class XiaoaiCloudPlugin {
             5,
             300
         );
+        this.scheduleDialogWindowExpiry();
         return config;
     }
 
@@ -7959,6 +7961,7 @@ class XiaoaiCloudPlugin {
     }
 
     private stopPolling() {
+        this.cancelDialogWindowExpiry();
         this.polling = false;
         if (this.pollTimer) {
             clearTimeout(this.pollTimer);
@@ -8107,6 +8110,64 @@ class XiaoaiCloudPlugin {
         this.armFastPolling(
             Math.max(FAST_POLL_WINDOW_MS, (this.continuousDialogWindow + 2) * 1000)
         );
+        this.scheduleDialogWindowExpiry();
+    }
+
+    private cancelDialogWindowExpiry() {
+        clearTimeout(this.dialogWindowExpiryTimer);
+        this.dialogWindowExpiryTimer = undefined;
+    }
+
+    private scheduleDialogWindowExpiry() {
+        this.cancelDialogWindowExpiry();
+        if (
+            this.currentMode !== "wake" ||
+            !this.config?.wakeConfirmation ||
+            this.lastDialogWindowOpenedAt <= 0
+        ) {
+            return;
+        }
+
+        const generation = this.serviceGeneration;
+        const expiresAtMs = (this.lastDialogWindowOpenedAt + this.continuousDialogWindow) * 1000;
+        const delayMs = clamp(Math.floor(expiresAtMs) + 1 - Date.now(), 0, 2_147_483_647);
+        this.dialogWindowExpiryTimer = setTimeout(() => {
+            this.dialogWindowExpiryTimer = undefined;
+            void this.queueLocalWakeReply(() => this.announceDialogWindowExpiry(generation));
+        }, delayMs);
+        this.dialogWindowExpiryTimer.unref();
+    }
+
+    private async announceDialogWindowExpiry(generation: number) {
+        const confirmation = this.config?.wakeConfirmation;
+        if (
+            generation !== this.serviceGeneration ||
+            this.currentMode !== "wake" ||
+            !confirmation ||
+            this.lastDialogWindowOpenedAt <= 0 ||
+            this.localWakeOperation ||
+            this.waitingForResponse ||
+            this.pendingAgentPromptCount > 0
+        ) {
+            return;
+        }
+        if (this.isDialogWindowActive()) {
+            this.scheduleDialogWindowExpiry();
+            return;
+        }
+
+        this.clearInterceptWindowState("dialog_window_expired");
+        const reply = confirmation.timeoutReply.replaceAll(
+            "{assistantName}",
+            () => confirmation.assistantName
+        );
+        try {
+            if (await this.playText(reply, { localWakeReply: true })) {
+                this.recordConsoleEvent("wake.exited", "免唤醒窗口已到期", reply, "success");
+            }
+        } catch (error) {
+            console.warn(`[唤醒确认] 到期播报失败: ${this.errorMessage(error)}`);
+        }
     }
 
     private createConversationInterceptSession(deviceId?: string) {
@@ -8186,6 +8247,7 @@ class XiaoaiCloudPlugin {
     }
 
     private clearInterceptWindowState(reason = "intercept_window_cleared") {
+        this.cancelDialogWindowExpiry();
         this.clearWaitingForResponse(reason);
         this.lastDialogWindowOpenedAt = 0;
         this.localWakeOperation = undefined;
@@ -8246,6 +8308,12 @@ class XiaoaiCloudPlugin {
         return kind ? { kind, config } : undefined;
     }
 
+    private queueLocalWakeReply<T>(run: () => Promise<T>) {
+        const next = this.localWakeReplyQueue.then(run, run);
+        this.localWakeReplyQueue = next.then(() => undefined, () => undefined);
+        return next;
+    }
+
     private async replyToLocalWakeCommand(
         kind: "confirm" | "exit",
         query: string,
@@ -8260,6 +8328,7 @@ class XiaoaiCloudPlugin {
         this.clearWaitingForResponse(`local_wake_${kind}`);
         this.recordConversationRoute(kind === "confirm" ? "wake-confirmation" : "exit", query, hint);
         if (kind === "exit") {
+            this.cancelDialogWindowExpiry();
             this.lastDialogWindowOpenedAt = 0;
             this.dialogWindowExplicitlyClosed = true;
             this.dialogWindowTiming = undefined;
@@ -8322,9 +8391,7 @@ class XiaoaiCloudPlugin {
                 if (this.localWakeOperation === operation) this.localWakeOperation = undefined;
             }
         };
-        const next = this.localWakeReplyQueue.then(run, run);
-        this.localWakeReplyQueue = next.then(() => undefined, () => undefined);
-        return next;
+        return this.queueLocalWakeReply(run);
     }
 
     private applyInterceptMode(mode: InterceptMode) {
@@ -8866,6 +8933,7 @@ class XiaoaiCloudPlugin {
         };
         this.config = nextConfig;
         this.continuousDialogWindow = nextSeconds;
+        this.scheduleDialogWindowExpiry();
         await this.persistResolvedProfile(nextConfig, this.device, true);
         return {
             seconds: nextSeconds,
@@ -10362,10 +10430,10 @@ class XiaoaiCloudPlugin {
                     this.recordConversationRoute("native", query, hint);
                     const windowState =
                         this.lastDialogWindowOpenedAt > 0
-                            ? `${timeSinceWindowOpened.toFixed(1)}s`
-                            : "从未激活";
+                            ? `距上次窗口激活 ${timeSinceWindowOpened.toFixed(1)}s`
+                            : "当前无免唤醒窗口";
                     console.log(
-                        `   [唤醒] 跳过：无唤醒词且不在对话窗口内 (距上次窗口激活 ${windowState})`
+                        `   [唤醒] 跳过：无唤醒词且不在对话窗口内 (${windowState})`
                     );
                 }
             }

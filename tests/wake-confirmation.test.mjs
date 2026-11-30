@@ -51,6 +51,7 @@ test("optional configuration and exact command recognition", () => {
     assert.equal(plugin.wakeWordPatternSource, "小龙虾");
     assert.equal(confirmation.enabled, true);
     assert.equal(confirmation.assistantName, "小龙虾");
+    assert.equal(confirmation.timeoutReply, "{assistantName}即将退出");
     for (const query of ["小龙虾", "呼叫小龙虾", "叫一下小龍蝦", "呼唤小龙蝦", "召唤，小龙虾！"]) {
         assert.equal(matchLocalWakeCommand(query, pattern, confirmation, false), "confirm", query);
     }
@@ -170,6 +171,64 @@ test("both OpenClaw text reply paths give long replies a full follow-up window",
         await plugin.handleIncomingQuery(followUp);
         assert.equal(forwards.length, 2);
         assert.equal(events.at(-1)[4].route, "native");
+    }
+});
+
+test("expiry uses the configured reply once after the refreshed playback window", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+    const { plugin, speech, forwards, events } = fixture(
+        resolveWakeConfirmation({ assistantName: "书房助手", timeoutReply: "{assistantName}退下啦！" })
+    );
+    plugin.continuousDialogWindow = 35;
+    plugin.sendOpenclawNotification = async () => false;
+    plugin.armDialogWindow();
+    t.mock.timers.tick(20_000);
+    const reply = "今天吃了两杯酸奶。";
+    await plugin.finalizeSpokenToolReply(reply);
+
+    t.mock.timers.tick(15_001);
+    await nextTurn();
+    assert.deepEqual(speech, [reply]);
+    const { expiresAt } = plugin.buildVoiceTakeoverState();
+    t.mock.timers.tick(Math.round(expiresAt - Date.now()) - 1);
+    assert.deepEqual(speech, [reply]);
+    t.mock.timers.tick(2);
+    await nextTurn();
+    assert.deepEqual(speech, [reply, "书房助手退下啦！"]);
+    assert.ok(events.some(([kind, title]) => kind === "wake.exited" && title === "免唤醒窗口已到期"));
+
+    await plugin.handleIncomingQuery("现在几点");
+    assert.equal(events.at(-1)[4].route, "native");
+    assert.deepEqual(forwards, []);
+    t.mock.timers.tick(35_000);
+    await nextTurn();
+    assert.equal(speech.length, 2);
+});
+
+test("manual exit, mode change and pending replies suppress the expiry announcement", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+
+    const manual = fixture();
+    manual.plugin.armDialogWindow();
+    const exit = manual.plugin.handleIncomingQuery("退出对话");
+    await nextTurn();
+    t.mock.timers.tick(1_000);
+    await exit;
+    t.mock.timers.tick(30_001);
+    await nextTurn();
+    assert.deepEqual(manual.speech, [confirmation.exitReply]);
+
+    for (const leave of [
+        plugin => plugin.applyInterceptMode("silent"),
+        plugin => plugin.stopService(),
+        plugin => plugin.createConversationInterceptSession("speaker-test"),
+    ]) {
+        const { plugin, speech } = fixture();
+        plugin.armDialogWindow();
+        await leave(plugin);
+        t.mock.timers.tick(30_001);
+        await nextTurn();
+        assert.deepEqual(speech, []);
     }
 });
 
