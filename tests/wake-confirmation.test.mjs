@@ -445,6 +445,119 @@ test("rejected fast pauses trigger one bounded stop before best-effort confirmat
     }
 });
 
+test("native playback recovery acknowledges receipt while the agent reply is pending", async () => {
+    for (const replyStarted of [false, true]) {
+        const { plugin } = fixture();
+        const releaseMonitorProbe = Promise.withResolvers();
+        const slowStopStarted = Promise.withResolvers();
+        const releaseStop = Promise.withResolvers();
+        const forwarded = [];
+        const stopCalls = [];
+        const speech = [];
+        let status = 1;
+        let statusReads = 0;
+        let slowStopSettled = false;
+        let interceptSession;
+        plugin.config.transitionPhrases = ["让我想想"];
+        delete plugin.interceptAndForward;
+        delete plugin.sendFastSpeakerInterruptCommand;
+        delete plugin.buildConversationInterceptGuardPlan;
+        plugin.forwardToOpenclaw = (text, options) => {
+            forwarded.push(text);
+            interceptSession = options.interceptSession;
+        };
+        plugin.ensureActionContext = async () => ({
+            device: plugin.device,
+            mina: {
+                playerPause: async () => ({ code: 0 }),
+                playerGetStatus: async () => {
+                    if (++statusReads === 1) await releaseMonitorProbe.promise;
+                    return { data: { info: { status } } };
+                },
+                playerStop: async (_id, { media }) => {
+                    stopCalls.push(media);
+                    status = 0;
+                    if (media === "app_ios") {
+                        slowStopStarted.resolve();
+                        await releaseStop.promise;
+                        slowStopSettled = true;
+                    }
+                    return { code: 0 };
+                },
+            },
+            miio: { usesOAuth: () => true },
+        });
+        plugin.appendDebugTrace = async (kind, detail) => {
+            if (kind === "conversation_transition_prompt_waiting_for_interrupt" ||
+                (kind === "conversation_transition_prompt_skipped" && detail.reason === "speaker_not_quiet")) {
+                releaseMonitorProbe.resolve();
+            }
+        };
+        plugin.playText = async text => {
+            speech.push({ text, status, slowStopSettled });
+            releaseMonitorProbe.resolve();
+            return true;
+        };
+
+        const intercept = plugin.interceptAndForward("查一下内存", {
+            interceptHint: { answersPresent: true, answerCount: 2, recordAgeMs: 1000 },
+        });
+        await Promise.race([slowStopStarted.promise, intercept]);
+        if (replyStarted && interceptSession) {
+            plugin.cancelInterceptForActiveVoiceRun({ interceptSessionId: interceptSession.id });
+        }
+        releaseStop.resolve();
+        await intercept;
+        assert.deepEqual(forwarded, ["查一下内存"]);
+        assert.deepEqual(stopCalls, ["common", "app_ios"]);
+        assert.deepEqual(speech, replyStarted ? [] : [{ text: "让我想想", status: 0, slowStopSettled: true }]);
+        plugin.stopPolling();
+    }
+});
+
+test("transition waits for parallel primary pauses even when playback already reports paused", async () => {
+    const { plugin } = fixture();
+    const releasePause = Promise.withResolvers();
+    const transitionDecision = Promise.withResolvers();
+    const speech = [];
+    let latePauseSettled = false;
+    delete plugin.interceptAndForward;
+    delete plugin.sendFastSpeakerInterruptCommand;
+    delete plugin.buildConversationInterceptGuardPlan;
+    plugin.forwardToOpenclaw = () => {};
+    plugin.ensureActionContext = async () => ({
+        device: plugin.device,
+        mina: {
+            playerPause: async (_id, { media }) => {
+                if (media === "app_ios") {
+                    await releasePause.promise;
+                    latePauseSettled = true;
+                }
+                return { code: 0 };
+            },
+            playerGetStatus: async () => ({ data: { info: { status: 2 } } }),
+        },
+        miio: { usesOAuth: () => true },
+    });
+    plugin.appendDebugTrace = async kind => {
+        if (kind === "conversation_transition_prompt_waiting_for_interrupt") transitionDecision.resolve();
+    };
+    plugin.playText = async () => {
+        speech.push(latePauseSettled);
+        transitionDecision.resolve();
+        return true;
+    };
+
+    const intercept = plugin.interceptAndForward("查一下内存", {
+        interceptHint: { answersPresent: true, answerCount: 1, recordAgeMs: 1000 },
+    });
+    await Promise.race([transitionDecision.promise, intercept]);
+    releasePause.resolve();
+    await intercept;
+    assert.deepEqual(speech, [true]);
+    plugin.stopPolling();
+});
+
 test("mode changes and service shutdown invalidate an acknowledgement in progress", async () => {
     for (const invalidate of [plugin => plugin.applyInterceptMode("silent"), plugin => { plugin.serviceGeneration++; }]) {
         const { plugin, speech } = fixture();

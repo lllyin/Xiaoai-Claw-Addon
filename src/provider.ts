@@ -381,6 +381,7 @@ interface ConversationInterceptSession {
     primaryInterruptAcceptedAtMs?: number;
     primaryInterruptAcceptedLabel?: string;
     primaryInterruptReason?: string;
+    primaryInterruptCommandsPending?: boolean;
     cancelledAtMs?: number;
     cancelReason?: string;
 }
@@ -622,6 +623,7 @@ interface ConversationInterceptSupplementalGuardState {
     primaryInterruptStartedAtMs?: number;
     primaryInterruptSettledAtMs?: number;
     primaryInterruptAccepted?: boolean;
+    transitionWaitingForQuiet?: boolean;
 }
 
 const DEFAULT_TRANSITION_PHRASES = ["让我想想", "嗯，稍等一下", "好的，我想想"];
@@ -15091,6 +15093,12 @@ class XiaoaiCloudPlugin {
             }
 
             previousSnapshot = snapshot;
+            if (
+                guardState?.transitionWaitingForQuiet &&
+                (snapshot?.status === 0 || snapshot?.status === 2)
+            ) {
+                break;
+            }
             if (!active && !reason) {
                 continue;
             }
@@ -15202,7 +15210,8 @@ class XiaoaiCloudPlugin {
         interceptStartedAtMs: number,
         plan: ConversationInterceptGuardPlan,
         actionContextPromise?: Promise<ActionContext>,
-        session?: ConversationInterceptSession
+        session?: ConversationInterceptSession,
+        answeredRecordGuard?: ConversationInterceptSupplementalGuardState
     ) {
         if (plan.suppressTransitionPrompt) {
             await this.appendDebugTrace("conversation_transition_prompt_skipped", {
@@ -15235,54 +15244,10 @@ class XiaoaiCloudPlugin {
 
         const acceptedInterruptAtMs =
             readNumber(session?.primaryInterruptAcceptedAtMs) || 0;
-        if (acceptedInterruptAtMs > 0) {
-            const safeDispatchAtMs =
-                acceptedInterruptAtMs +
-                CONVERSATION_INTERCEPT_TRANSITION_ASSUME_QUIET_AFTER_INTERRUPT_MS;
-            const acceptedWaitMs = safeDispatchAtMs - Date.now();
-            if (acceptedWaitMs > 0) {
-                await sleep(acceptedWaitMs);
-            }
-            if (!this.isConversationInterceptSessionActive(session)) {
-                return;
-            }
-            const elapsedBeforeDispatchMs = Math.max(
-                0,
-                Date.now() - interceptStartedAtMs
-            );
-            if (
-                elapsedBeforeDispatchMs >
-                CONVERSATION_INTERCEPT_TRANSITION_MAX_DISPATCH_ELAPSED_MS
-            ) {
-                await this.appendDebugTrace("conversation_transition_prompt_skipped", {
-                    reason: "stale_transition_prompt_after_interrupt",
-                    aggressive: plan.aggressive,
-                    transitionGraceMs: plan.transitionGraceMs,
-                    elapsedMs: elapsedBeforeDispatchMs,
-                    acceptedInterruptAgeMs: Date.now() - acceptedInterruptAtMs,
-                    acceptedLabel: session?.primaryInterruptAcceptedLabel,
-                    interruptReason: session?.primaryInterruptReason,
-                });
-                return;
-            }
-            await this.appendDebugTrace("conversation_transition_prompt_assumed_quiet", {
-                aggressive: plan.aggressive,
-                transitionGraceMs: plan.transitionGraceMs,
-                elapsedMs: elapsedBeforeDispatchMs,
-                acceptedInterruptAgeMs: Date.now() - acceptedInterruptAtMs,
-                acceptedLabel: session?.primaryInterruptAcceptedLabel,
-                interruptReason: session?.primaryInterruptReason,
-                strategy: "accepted_interrupt_anchor",
-            });
-            this.clearConversationInterceptSession(
-                session,
-                "transition_prompt_started"
-            );
-            await this.sendTransitionPrompt();
-            return;
-        }
-
-        const waitMs = interceptStartedAtMs + plan.transitionGraceMs - Date.now();
+        const earliestDispatchAtMs = acceptedInterruptAtMs > 0
+            ? acceptedInterruptAtMs + CONVERSATION_INTERCEPT_TRANSITION_ASSUME_QUIET_AFTER_INTERRUPT_MS
+            : interceptStartedAtMs + plan.transitionGraceMs;
+        const waitMs = earliestDispatchAtMs - Date.now();
         if (waitMs > 0) {
             await sleep(waitMs);
         }
@@ -15290,34 +15255,76 @@ class XiaoaiCloudPlugin {
             return;
         }
 
-        const { device, mina } = actionContextPromise
-            ? await actionContextPromise
-            : await this.ensureActionContext();
-        if (!this.isConversationInterceptSessionActive(session)) {
-            return;
-        }
-        const settled = await this.verifySpeakerCommandState(
-            mina,
-            device.minaDeviceId,
-            (snapshot) => this.isSpeakerPlaybackPausedOrStopped(snapshot),
-            [0],
-            {
-                timeoutMs: CONVERSATION_INTERCEPT_TRANSITION_VERIFY_TIMEOUT_MS,
-                maxAttempts: 1,
-                skipMediaFallback: true,
+        const dispatchDeadlineAtMs =
+            interceptStartedAtMs + CONVERSATION_INTERCEPT_TRANSITION_MAX_DISPATCH_ELAPSED_MS;
+        const verifyQuiet = !acceptedInterruptAtMs || answeredRecordGuard !== undefined;
+        if (verifyQuiet) {
+            const { device, mina } = actionContextPromise
+                ? await actionContextPromise
+                : await this.ensureActionContext();
+            if (!this.isConversationInterceptSessionActive(session)) {
+                return;
             }
-        );
-        if (!this.isConversationInterceptSessionActive(session)) {
-            return;
+            const readQuietState = () => this.verifySpeakerCommandState(
+                mina,
+                device.minaDeviceId,
+                (snapshot) => answeredRecordGuard
+                    ? snapshot?.status === 0 || snapshot?.status === 2
+                    : this.isSpeakerPlaybackPausedOrStopped(snapshot),
+                [0],
+                {
+                    timeoutMs: CONVERSATION_INTERCEPT_TRANSITION_VERIFY_TIMEOUT_MS,
+                    maxAttempts: 1,
+                    skipMediaFallback: true,
+                }
+            );
+            let settled = await readQuietState();
+            if (!this.isConversationInterceptSessionActive(session)) {
+                return;
+            }
+            if (answeredRecordGuard && (
+                !settled.ok || session?.primaryInterruptCommandsPending || answeredRecordGuard.attemptsUsed > 0
+            )) {
+                answeredRecordGuard.transitionWaitingForQuiet = true;
+                void this.appendDebugTrace("conversation_transition_prompt_waiting_for_interrupt", {
+                    snapshot: this.summarizeSpeakerPlaybackSnapshot(settled.snapshot),
+                    supplementalAttempts: answeredRecordGuard.attemptsUsed,
+                }).catch(() => undefined);
+
+                const remainingMs = dispatchDeadlineAtMs - Date.now();
+                if (remainingMs <= 0) {
+                    return;
+                }
+                const drained = await Promise.race([
+                    this.drainSpeakerInterrupts().then(() => true),
+                    sleep(remainingMs).then(() => false),
+                ]);
+                if (
+                    !drained || !this.isConversationInterceptSessionActive(session) ||
+                    Date.now() >= dispatchDeadlineAtMs
+                ) {
+                    return;
+                }
+                settled = await readQuietState();
+                if (!this.isConversationInterceptSessionActive(session)) {
+                    return;
+                }
+            }
+            if (!settled.ok) {
+                await this.appendDebugTrace("conversation_transition_prompt_skipped", {
+                    reason: "speaker_not_quiet",
+                    aggressive: plan.aggressive,
+                    transitionGraceMs: plan.transitionGraceMs,
+                    snapshot: this.summarizeSpeakerPlaybackSnapshot(settled.snapshot),
+                });
+                return;
+            }
         }
         const elapsedBeforeDispatchMs = Math.max(
             0,
             Date.now() - interceptStartedAtMs
         );
-        if (
-            elapsedBeforeDispatchMs >
-            CONVERSATION_INTERCEPT_TRANSITION_MAX_DISPATCH_ELAPSED_MS
-        ) {
+        if (Date.now() > dispatchDeadlineAtMs) {
             await this.appendDebugTrace("conversation_transition_prompt_skipped", {
                 reason: "stale_transition_prompt",
                 aggressive: plan.aggressive,
@@ -15326,38 +15333,23 @@ class XiaoaiCloudPlugin {
             });
             return;
         }
-        const acceptedInterruptAgeMs =
-            acceptedInterruptAtMs > 0 ? Date.now() - acceptedInterruptAtMs : 0;
-        const canAssumeQuietAfterAcceptedInterrupt =
-            !settled.ok &&
-            acceptedInterruptAgeMs >=
-                CONVERSATION_INTERCEPT_TRANSITION_ASSUME_QUIET_AFTER_INTERRUPT_MS &&
-            !this.isSpeakerPlaybackActivelyPlaying(settled.snapshot);
-        if (!settled.ok && !canAssumeQuietAfterAcceptedInterrupt) {
-            await this.appendDebugTrace("conversation_transition_prompt_skipped", {
-                reason: "speaker_not_quiet",
+        if (!verifyQuiet) {
+            void this.appendDebugTrace("conversation_transition_prompt_assumed_quiet", {
                 aggressive: plan.aggressive,
                 transitionGraceMs: plan.transitionGraceMs,
-                snapshot: this.summarizeSpeakerPlaybackSnapshot(settled.snapshot),
-            });
-            return;
-        }
-        if (canAssumeQuietAfterAcceptedInterrupt) {
-            await this.appendDebugTrace("conversation_transition_prompt_assumed_quiet", {
-                aggressive: plan.aggressive,
-                transitionGraceMs: plan.transitionGraceMs,
-                acceptedInterruptAgeMs,
+                elapsedMs: elapsedBeforeDispatchMs,
+                acceptedInterruptAgeMs: Date.now() - acceptedInterruptAtMs,
                 acceptedLabel: session?.primaryInterruptAcceptedLabel,
                 interruptReason: session?.primaryInterruptReason,
-                snapshot: this.summarizeSpeakerPlaybackSnapshot(settled.snapshot),
-            });
+                strategy: "accepted_interrupt_anchor",
+            }).catch(() => undefined);
         }
 
         this.clearConversationInterceptSession(
             session,
             "transition_prompt_started"
         );
-        await this.sendTransitionPrompt();
+        await this.trackSpeakerInterrupt(this.sendTransitionPrompt());
     }
 
     private computeLateRecordFastForwardWaitMs(deviceId?: string) {
@@ -19796,6 +19788,7 @@ class XiaoaiCloudPlugin {
             timeoutMs?: number;
             minaTimeoutMs?: number;
             miioTimeoutMs?: number;
+            interceptSession?: ConversationInterceptSession;
         }
     ) {
         const startedAtMs = Date.now();
@@ -19887,8 +19880,14 @@ class XiaoaiCloudPlugin {
         const labeledPromises = commands.map((command) =>
             command.promise.then(() => command.label)
         );
+        const settledCommands = Promise.allSettled(labeledPromises);
+        const session = options?.interceptSession;
+        if (session) {
+            session.primaryInterruptCommandsPending = true;
+            void settledCommands.then(() => { session.primaryInterruptCommandsPending = false; });
+        }
         const traceSettledCommands = (acceptedLabel?: string) => {
-            void Promise.allSettled(labeledPromises)
+            void settledCommands
                 .then((results) =>
                     this.appendDebugTrace("speaker_fast_interrupt_commands_settled", {
                         deviceId: device.minaDeviceId,
@@ -21466,6 +21465,7 @@ class XiaoaiCloudPlugin {
                 {
                     stopFallback: false,
                     timeoutMs: SPEAKER_FAST_INTERRUPT_TIMEOUT_MS,
+                    interceptSession,
                 }
             );
             supplementalGuardState.primaryInterruptSettledAtMs = Date.now();
@@ -21620,11 +21620,11 @@ class XiaoaiCloudPlugin {
                 interceptStartedAtMs,
                 guardPlan,
                 actionContextPromise,
-                interceptSession
+                interceptSession,
+                interceptHint?.answersPresent ? supplementalGuardState : undefined
             ).catch((error) => {
                 console.error(`[XiaoAI Cloud] 过渡播报失败: ${this.errorMessage(error)}`);
             });
-            this.trackSpeakerInterrupt(transitionPromptTask);
         };
         if (!interceptHint?.answersPresent) {
             if (issueForwardOnce("immediate")) {
